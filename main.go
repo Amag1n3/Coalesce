@@ -116,7 +116,7 @@ func streamChatCompletion(w http.ResponseWriter, provider Provider, req ChatRequ
 	w.Header().Set("Connection", "keep-alive")
 
 	err := provider.StreamChatCompletion(req, func(content string) {
-		chunk := ChatStreamChunk{Choices: []ChatStreamChoice{{Delta: ChatDelta{Content: content}}}}
+		chunk := ChatStreamChunk{ID: req.Model, Choices: []ChatStreamChoice{{Delta: ChatDelta{Content: content}}}}
 		data, _ := json.Marshal(chunk)
 		fmt.Fprintf(w, "data: %s\n\n", data)
 		flusher.Flush()
