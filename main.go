@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -20,36 +21,54 @@ func main() {
 		log.Fatal("GROQ_API_KEY not set (copy .env.example to .env and fill it in)")
 	}
 
-	groq := &groqClient{apiKey: apiKey}
+	groqEntry := providerEntry{
+		provider: &groqClient{apiKey: apiKey},
+		breaker:  newCircuitBreaker(3, 15*time.Second),
+	}
 	// Gemini key is optional at startup: a request only fails if it actually
 	// routes to Gemini and no key is configured, surfaced as a normal 502.
-	gemini := &geminiClient{apiKey: os.Getenv("GEMINI_API_KEY")}
+	geminiEntry := providerEntry{
+		provider: &geminiClient{apiKey: os.Getenv("GEMINI_API_KEY")},
+		breaker:  newCircuitBreaker(3, 15*time.Second),
+	}
 	respCache := newCache()
-	// ponytail: 10 requests/sec per key, in-memory only — fine for Phase 0/1, revisit if this needs to survive a restart or scale past one instance.
+	// ponytail: 10 requests/sec per key, in-memory only — fine for now, revisit if this needs to survive a restart or scale past one instance.
 	rateLimiter := limiter.NewTokenBucket(10, time.Second)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("POST /v1/chat/completions", chatHandler(groq, gemini, respCache, rateLimiter))
+	mux.HandleFunc("POST /v1/chat/completions", chatHandler(groqEntry, geminiEntry, respCache, rateLimiter))
 
 	const addr = ":8080"
 	log.Printf("Coalesce listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
 
+// providerEntry pairs a provider with its own circuit breaker — the breaker
+// tracks the health of the whole provider (its API/network path), not any one
+// model, since a provider-wide outage affects every model it serves.
+type providerEntry struct {
+	provider Provider
+	breaker  *circuitBreaker
+}
+
 // pickProvider routes by model name. Gemini's models are always "gemini-*";
 // everything else goes to Groq. A static two-way switch is all two providers need —
 // revisit if a third provider makes this need a real registry.
-func pickProvider(model string, groq, gemini Provider) Provider {
+func pickProvider(model string, groq, gemini providerEntry) providerEntry {
 	if strings.HasPrefix(model, "gemini") {
 		return gemini
 	}
 	return groq
 }
 
-func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Limiter) http.HandlerFunc {
+func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLimiter limiter.Limiter) http.HandlerFunc {
+	resolve := func(model string) providerEntry {
+		return pickProvider(model, groqEntry, geminiEntry)
+	}
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Authorization")
 		if key == "" {
@@ -72,10 +91,8 @@ func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Li
 			return
 		}
 
-		provider := pickProvider(req.Model, groq, gemini)
-
 		if req.Stream {
-			streamChatCompletion(w, provider, req)
+			streamChatCompletion(w, req, resolve)
 			return
 		}
 
@@ -84,14 +101,9 @@ func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Li
 			return
 		}
 
-		var resp *ChatResponse
-		err = withRetry(func() error {
-			var callErr error
-			resp, callErr = provider.ChatCompletion(req)
-			return callErr
-		})
+		resp, err := completeWithFallback(req, resolve)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, err.Error(), statusFor(err))
 			return
 		}
 
@@ -100,35 +112,117 @@ func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Li
 	}
 }
 
-// streamChatCompletion is deliberately not wrapped in withRetry: once a chunk has
-// been flushed to the client, transparently retrying would double up a
-// partially-delivered response. Real fix: track "have we flushed yet" and only
-// retry the pre-first-byte window — not needed until this is an actual problem.
-func streamChatCompletion(w http.ResponseWriter, provider Provider, req ChatRequest) {
+// completeWithFallback tries req.Model, then each of req.FallbackModels in
+// order, skipping any whose provider circuit is currently open. Each candidate
+// still goes through withRetry individually before being counted as a failure.
+func completeWithFallback(req ChatRequest, resolve func(model string) providerEntry) (*ChatResponse, error) {
+	models := append([]string{req.Model}, req.FallbackModels...)
+
+	var lastErr error
+	for _, model := range models {
+		entry := resolve(model)
+		if !entry.breaker.Allow() {
+			lastErr = &providerError{statusCode: http.StatusServiceUnavailable, body: model + ": circuit open"}
+			continue
+		}
+
+		attempt := req
+		attempt.Model = model
+		attempt.FallbackModels = nil // gateway-internal; never forward to the provider
+
+		var resp *ChatResponse
+		err := withRetry(func() error {
+			var callErr error
+			resp, callErr = entry.provider.ChatCompletion(attempt)
+			return callErr
+		})
+		if err != nil {
+			entry.breaker.RecordFailure()
+			lastErr = err
+			continue
+		}
+
+		entry.breaker.RecordSuccess()
+		return resp, nil
+	}
+	return nil, lastErr
+}
+
+// streamChatCompletion mirrors completeWithFallback's fallback order, but only
+// moves to the next candidate if nothing has been flushed to the client yet —
+// same reasoning as withRetry not covering streaming: once bytes are out,
+// silently swapping providers would double up a partial response.
+func streamChatCompletion(w http.ResponseWriter, req ChatRequest, resolve func(model string) providerEntry) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	err := provider.StreamChatCompletion(req, func(content string) {
-		chunk := ChatStreamChunk{ID: req.Model, Choices: []ChatStreamChoice{{Delta: ChatDelta{Content: content}}}}
-		data, _ := json.Marshal(chunk)
-		fmt.Fprintf(w, "data: %s\n\n", data)
-		flusher.Flush()
-	})
-	if err != nil {
-		fmt.Fprintf(w, "data: {\"error\":%q}\n\n", err.Error())
-		flusher.Flush()
-		return
+	headersSent := false
+	sendHeaders := func() {
+		if headersSent {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		headersSent = true
 	}
 
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	models := append([]string{req.Model}, req.FallbackModels...)
+	var lastErr error
+
+	for _, model := range models {
+		entry := resolve(model)
+		if !entry.breaker.Allow() {
+			lastErr = &providerError{statusCode: http.StatusServiceUnavailable, body: model + ": circuit open"}
+			continue
+		}
+
+		attempt := req
+		attempt.Model = model
+		attempt.FallbackModels = nil // gateway-internal; never forward to the provider
+
+		flushed := false
+		err := entry.provider.StreamChatCompletion(attempt, func(content string) {
+			flushed = true
+			sendHeaders()
+			chunk := ChatStreamChunk{ID: model, Model: model, Choices: []ChatStreamChoice{{Delta: ChatDelta{Content: content}}}}
+			data, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		})
+
+		if err == nil {
+			entry.breaker.RecordSuccess()
+			sendHeaders()
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			return
+		}
+
+		entry.breaker.RecordFailure()
+		lastErr = err
+		if flushed {
+			fmt.Fprintf(w, "data: {\"error\":%q}\n\n", err.Error())
+			flusher.Flush()
+			return
+		}
+		// Nothing flushed yet for this candidate — safe to try the next one.
+	}
+
+	http.Error(w, lastErr.Error(), statusFor(lastErr))
+}
+
+// statusFor surfaces a providerError's real upstream status (e.g. 503 for an
+// open circuit) instead of collapsing every failure into a flat 502.
+func statusFor(err error) int {
+	var perr *providerError
+	if errors.As(err, &perr) {
+		return perr.statusCode
+	}
+	return http.StatusBadGateway
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

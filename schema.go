@@ -12,6 +12,10 @@ type ChatRequest struct {
 	Model    string        `json:"model"`
 	Messages []ChatMessage `json:"messages"`
 	Stream   bool          `json:"stream,omitempty"`
+	// FallbackModels is the caller's opt-in fallback order: if Model's provider
+	// circuit is open (or the request ultimately fails), try these in order.
+	// The gateway never substitutes a model the caller didn't ask for.
+	FallbackModels []string `json:"fallback_models,omitempty"`
 }
 
 type ChatChoice struct {
@@ -20,6 +24,7 @@ type ChatChoice struct {
 
 type ChatResponse struct {
 	ID      string       `json:"id"`
+	Model   string       `json:"model"`
 	Choices []ChatChoice `json:"choices"`
 }
 
@@ -35,6 +40,7 @@ type ChatStreamChoice struct {
 
 type ChatStreamChunk struct {
 	ID      string             `json:"id"`
+	Model   string             `json:"model"`
 	Choices []ChatStreamChoice `json:"choices"`
 }
 

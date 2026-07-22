@@ -47,6 +47,7 @@ func (c *groqClient) ChatCompletion(req ChatRequest) (*ChatResponse, error) {
 	if err := json.Unmarshal(respBody, &chatResp); err != nil {
 		return nil, err
 	}
+	chatResp.Model = req.Model
 	return &chatResp, nil
 }
 

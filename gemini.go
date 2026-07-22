@@ -88,7 +88,8 @@ func (c *geminiClient) ChatCompletion(req ChatRequest) (*ChatResponse, error) {
 	}
 
 	return &ChatResponse{
-		ID: req.Model,
+		ID:    req.Model,
+		Model: req.Model,
 		Choices: []ChatChoice{
 			{Message: ChatMessage{Role: "assistant", Content: gResp.Candidates[0].Content.Parts[0].Text}},
 		},
