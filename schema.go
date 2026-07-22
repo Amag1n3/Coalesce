@@ -22,10 +22,17 @@ type ChatChoice struct {
 	Message ChatMessage `json:"message"`
 }
 
+type ChatUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
 type ChatResponse struct {
 	ID      string       `json:"id"`
 	Model   string       `json:"model"`
 	Choices []ChatChoice `json:"choices"`
+	Usage   ChatUsage    `json:"usage"`
 }
 
 // ChatStreamChunk mirrors OpenAI/Groq's streaming delta shape — the gateway's

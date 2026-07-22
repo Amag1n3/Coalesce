@@ -67,3 +67,20 @@ func TestCircuitBreakerReopensOnFailedProbe(t *testing.T) {
 		t.Fatal("expected breaker to reopen after a failed probe, before cooldown elapses again")
 	}
 }
+
+func BenchmarkCircuitBreakerAllow(b *testing.B) {
+	cb := newCircuitBreaker(1<<30, time.Hour) // threshold high enough to never trip during the run
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cb.Allow()
+	}
+}
+
+func BenchmarkCircuitBreakerAllowParallel(b *testing.B) {
+	cb := newCircuitBreaker(1<<30, time.Hour)
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			cb.Allow()
+		}
+	})
+}

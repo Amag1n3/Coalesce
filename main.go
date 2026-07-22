@@ -32,6 +32,18 @@ func main() {
 		breaker:  newCircuitBreaker(3, 15*time.Second),
 	}
 	respCache := newCache()
+	st := newStats()
+	// Semantic caching (embedding.go, semanticcache.go) is built and unit-tested
+	// but deliberately NOT wired in below. Live A/B testing 2026-07-23 found no
+	// single threshold reliably separates true paraphrases from the "same
+	// template, different entity" false-positive case (e.g. "capital of France"
+	// vs "capital of Germany" scored anywhere from 0.75 to 0.82 depending on
+	// trivial rewording — directly overlapping genuine paraphrase scores of
+	// 0.80-0.91). A demonstrated false positive there means a wrong factual
+	// answer served with high confidence — worse than not caching at all.
+	// Needs a smarter approach (entity-aware check, LLM-judge confirmation, or
+	// a much higher/safer threshold that sacrifices most of the hit rate)
+	// before this is safe to enable.
 	// ponytail: 10 requests/sec per key, in-memory only — fine for now, revisit if this needs to survive a restart or scale past one instance.
 	rateLimiter := limiter.NewTokenBucket(10, time.Second)
 
@@ -39,7 +51,10 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("POST /v1/chat/completions", chatHandler(groqEntry, geminiEntry, respCache, rateLimiter))
+	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, st.Snapshot())
+	})
+	mux.HandleFunc("POST /v1/chat/completions", chatHandler(groqEntry, geminiEntry, respCache, rateLimiter, st))
 
 	const addr = ":8080"
 	log.Printf("Coalesce listening on %s", addr)
@@ -64,7 +79,7 @@ func pickProvider(model string, groq, gemini providerEntry) providerEntry {
 	return groq
 }
 
-func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLimiter limiter.Limiter) http.HandlerFunc {
+func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLimiter limiter.Limiter, st *stats) http.HandlerFunc {
 	resolve := func(model string) providerEntry {
 		return pickProvider(model, groqEntry, geminiEntry)
 	}
@@ -97,6 +112,7 @@ func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLim
 		}
 
 		if cached, ok := respCache.Get(req); ok {
+			st.recordCacheHit(estimateCost(cached.Model, cached.Usage))
 			writeJSON(w, cached)
 			return
 		}
@@ -108,6 +124,7 @@ func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLim
 		}
 
 		respCache.Set(req, resp)
+		st.recordCacheMiss(resp.Usage, estimateCost(resp.Model, resp.Usage))
 		writeJSON(w, resp)
 	}
 }

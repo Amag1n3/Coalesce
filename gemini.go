@@ -34,6 +34,16 @@ type geminiResponse struct {
 	Candidates []struct {
 		Content geminiContent `json:"content"`
 	} `json:"candidates"`
+	UsageMetadata struct {
+		PromptTokenCount     int `json:"promptTokenCount"`
+		CandidatesTokenCount int `json:"candidatesTokenCount"`
+		// ThoughtsTokenCount: Gemini 2.5+ "thinking" tokens — generated and billed
+		// at the output rate, but NOT included in CandidatesTokenCount. Folded into
+		// our own CompletionTokens below so PromptTokens+CompletionTokens==TotalTokens
+		// holds for every provider, and cost isn't silently undercounted.
+		ThoughtsTokenCount int `json:"thoughtsTokenCount"`
+		TotalTokenCount    int `json:"totalTokenCount"`
+	} `json:"usageMetadata"`
 }
 
 // toGeminiContents translates the unified messages shape into Gemini's contents/parts
@@ -92,6 +102,11 @@ func (c *geminiClient) ChatCompletion(req ChatRequest) (*ChatResponse, error) {
 		Model: req.Model,
 		Choices: []ChatChoice{
 			{Message: ChatMessage{Role: "assistant", Content: gResp.Candidates[0].Content.Parts[0].Text}},
+		},
+		Usage: ChatUsage{
+			PromptTokens:     gResp.UsageMetadata.PromptTokenCount,
+			CompletionTokens: gResp.UsageMetadata.CandidatesTokenCount + gResp.UsageMetadata.ThoughtsTokenCount,
+			TotalTokens:      gResp.UsageMetadata.TotalTokenCount,
 		},
 	}, nil
 }
