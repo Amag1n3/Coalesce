@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -24,7 +25,7 @@ func main() {
 	// routes to Gemini and no key is configured, surfaced as a normal 502.
 	gemini := &geminiClient{apiKey: os.Getenv("GEMINI_API_KEY")}
 	respCache := newCache()
-	// ponytail: 10 requests/sec per key, in-memory only — fine for Phase 0, revisit if this needs to survive a restart or scale past one instance.
+	// ponytail: 10 requests/sec per key, in-memory only — fine for Phase 0/1, revisit if this needs to survive a restart or scale past one instance.
 	rateLimiter := limiter.NewTokenBucket(10, time.Second)
 
 	mux := http.NewServeMux()
@@ -71,13 +72,24 @@ func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Li
 			return
 		}
 
+		provider := pickProvider(req.Model, groq, gemini)
+
+		if req.Stream {
+			streamChatCompletion(w, provider, req)
+			return
+		}
+
 		if cached, ok := respCache.Get(req); ok {
 			writeJSON(w, cached)
 			return
 		}
 
-		provider := pickProvider(req.Model, groq, gemini)
-		resp, err := provider.ChatCompletion(req)
+		var resp *ChatResponse
+		err = withRetry(func() error {
+			var callErr error
+			resp, callErr = provider.ChatCompletion(req)
+			return callErr
+		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -86,6 +98,37 @@ func chatHandler(groq, gemini Provider, respCache *cache, rateLimiter limiter.Li
 		respCache.Set(req, resp)
 		writeJSON(w, resp)
 	}
+}
+
+// streamChatCompletion is deliberately not wrapped in withRetry: once a chunk has
+// been flushed to the client, transparently retrying would double up a
+// partially-delivered response. Real fix: track "have we flushed yet" and only
+// retry the pre-first-byte window — not needed until this is an actual problem.
+func streamChatCompletion(w http.ResponseWriter, provider Provider, req ChatRequest) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	err := provider.StreamChatCompletion(req, func(content string) {
+		chunk := ChatStreamChunk{Choices: []ChatStreamChoice{{Delta: ChatDelta{Content: content}}}}
+		data, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", data)
+		flusher.Flush()
+	})
+	if err != nil {
+		fmt.Fprintf(w, "data: {\"error\":%q}\n\n", err.Error())
+		flusher.Flush()
+		return
+	}
+
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
