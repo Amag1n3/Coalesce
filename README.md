@@ -142,10 +142,10 @@ Refreshed automatically on every push to `main` by [`.github/workflows/benchmark
 
 <!-- BENCH:START -->
 ```
-BenchmarkCacheGet-10                       435.2 ns/op    208 B/op    3 allocs/op
-BenchmarkCacheSet-10                       451.5 ns/op    208 B/op    3 allocs/op
-BenchmarkCircuitBreakerAllow-10              7.16 ns/op      0 B/op    0 allocs/op
-BenchmarkCircuitBreakerAllowParallel-10     139.6 ns/op      0 B/op    0 allocs/op
+BenchmarkCacheGet-4                      	 2334604	       510.7 ns/op	     208 B/op	       3 allocs/op
+BenchmarkCacheSet-4                      	 2293597	       522.1 ns/op	     208 B/op	       3 allocs/op
+BenchmarkCircuitBreakerAllow-4           	191132616	         6.273 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCircuitBreakerAllowParallel-4   	52497560	        22.38 ns/op	       0 B/op	       0 allocs/op
 ```
 <!-- BENCH:END -->
 
