@@ -1,0 +1,50 @@
+name: benchmarks
+
+# Runs the test suite and benchmarks on every push to main, then rewrites the
+# fenced block between <!-- BENCH:START/END --> in README.md with fresh
+# numbers. Keeps the README's benchmark section true instead of a stale
+# hand-pasted snapshot.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Benchmark
+        run: go test -bench=. -benchmem ./... | tee bench.txt
+
+      - name: Refresh README benchmark block
+        run: |
+          grep '^Benchmark' bench.txt > bench_lines.txt
+          sed -n '1,/<!-- BENCH:START -->/p' README.md > README.md.new
+          echo '```' >> README.md.new
+          cat bench_lines.txt >> README.md.new
+          echo '```' >> README.md.new
+          sed -n '/<!-- BENCH:END -->/,$p' README.md >> README.md.new
+          mv README.md.new README.md
+          rm bench_lines.txt
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git diff --quiet README.md || {
+            git add README.md
+            git commit -m "docs: refresh benchmark numbers [skip ci]"
+            git push
+          }

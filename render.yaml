@@ -1,0 +1,23 @@
+# Render Blueprint for the read-only public demo.
+# DEMO_MODE=1 disables /v1/chat/completions entirely (see main.go) — only
+# /healthz, /v1/stats, and the static dashboard are reachable. The demo's own
+# traffic loop (demo.go) is what keeps the numbers moving; no public input
+# ever reaches a provider.
+#
+# NOTE: not verified against a live Render deploy — sanity-check the
+# `env`/build/start keys against Render's current dashboard when you connect
+# the repo; it auto-suggests these for a detected go.mod and will tell you if
+# this schema has drifted.
+services:
+  - type: web
+    name: coalesce-demo
+    env: go
+    plan: free
+    buildCommand: go build -o coalesce .
+    startCommand: ./coalesce
+    healthCheckPath: /healthz
+    envVars:
+      - key: DEMO_MODE
+        value: "1"
+      - key: GROQ_API_KEY
+        sync: false

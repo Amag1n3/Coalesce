@@ -54,7 +54,18 @@ func main() {
 	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, st.Snapshot())
 	})
-	mux.HandleFunc("POST /v1/chat/completions", chatHandler(groqEntry, geminiEntry, respCache, rateLimiter, st))
+
+	// DEMO_MODE is for a public deployment: no /v1/chat/completions route at
+	// all, so there's no way to relay traffic through the keys behind it.
+	// The dashboard's numbers still move — a self-generated traffic loop
+	// exercises the exact same cache/fallback/stats path, just with a fixed,
+	// small prompt set instead of public input.
+	if os.Getenv("DEMO_MODE") != "" {
+		go runDemoTraffic(groqEntry, respCache, st)
+		mux.Handle("/", http.FileServer(http.Dir("demo")))
+	} else {
+		mux.HandleFunc("POST /v1/chat/completions", chatHandler(groqEntry, geminiEntry, respCache, rateLimiter, st))
+	}
 
 	const addr = ":8080"
 	log.Printf("Coalesce listening on %s", addr)
@@ -111,22 +122,33 @@ func chatHandler(groqEntry, geminiEntry providerEntry, respCache *cache, rateLim
 			return
 		}
 
-		if cached, ok := respCache.Get(req); ok {
-			st.recordCacheHit(estimateCost(cached.Model, cached.Usage))
-			writeJSON(w, cached)
-			return
-		}
-
-		resp, err := completeWithFallback(req, resolve)
+		resp, err := serveCompletion(req, resolve, respCache, st)
 		if err != nil {
 			http.Error(w, err.Error(), statusFor(err))
 			return
 		}
-
-		respCache.Set(req, resp)
-		st.recordCacheMiss(resp.Usage, estimateCost(resp.Model, resp.Usage))
 		writeJSON(w, resp)
 	}
+}
+
+// serveCompletion runs one non-streaming completion through the cache,
+// fallback routing, and stats accounting. Shared by chatHandler and, in
+// DEMO_MODE, runDemoTraffic — so a public demo's self-generated traffic goes
+// through the exact same path real traffic would.
+func serveCompletion(req ChatRequest, resolve func(model string) providerEntry, respCache *cache, st *stats) (*ChatResponse, error) {
+	if cached, ok := respCache.Get(req); ok {
+		st.recordCacheHit(estimateCost(cached.Model, cached.Usage))
+		return cached, nil
+	}
+
+	resp, err := completeWithFallback(req, resolve)
+	if err != nil {
+		return nil, err
+	}
+
+	respCache.Set(req, resp)
+	st.recordCacheMiss(resp.Usage, estimateCost(resp.Model, resp.Usage))
+	return resp, nil
 }
 
 // completeWithFallback tries req.Model, then each of req.FallbackModels in
